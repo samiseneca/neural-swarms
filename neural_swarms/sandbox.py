@@ -7,9 +7,10 @@ the machine (backend()):
   macOS     seatbelt (sandbox-exec). The profile is adapted from neural-code's, which is
             adapted from openai/codex (Apache-2.0). https://github.com/openai/codex
   Linux     bubblewrap (bwrap), if it is installed and works here (in some containers it can't)
-  else      none: Windows, or Linux without a working bwrap. The agents still run, but only the
-            harness's permission check (permissions.py) and, for Codex, Codex's own sandbox
-            stand between them and your files.
+  Windows   codex sandbox via `-P` permission profile (requires Codex CLI installed)
+  else      none: Windows without a Codex profile, or Linux without a working bwrap. The agents
+            still run, but only the harness's permission check (permissions.py) and, for Codex,
+            Codex's own sandbox stand between them and your files.
 
 NEURAL_SWARMS_SANDBOX picks: `auto` (the default: the OS sandbox if there is one, else none, with
 a warning), `required` (refuse Claude Code and Codex agents without one) or `off` (never wrap).
@@ -152,13 +153,15 @@ def bwrap_works():
 
 
 def backend():
-    """The OS sandbox that fences Claude Code and Codex agents here: "seatbelt", "bubblewrap" or None."""
+    """The OS sandbox that fences Claude Code and Codex agents here: "seatbelt", "bubblewrap" or "windows"."""
     if mode() == "off":
         return None
     if sys.platform == "darwin" and shutil.which("sandbox-exec"):
         return "seatbelt"
     if sys.platform.startswith("linux") and bwrap_works():
         return "bubblewrap"
+    if sys.platform == "win32":
+        return "windows"
     return None
 
 
@@ -271,6 +274,57 @@ def codex_sandbox_args(roots):
             "-c", "sandbox_workspace_write.network_access=true"]
 
 
+def windows_profile(roots, home_dir, hide=(), readable=(), also=(), network=True):
+    """Generate a temporary Codex permission-profile TOML for the Windows sandbox.
+
+    Args:
+        roots: base writable roots (from agent's write grant)
+        home_dir: agent's home directory
+        hide: paths to hide from the agent
+        readable: paths the agent may read
+        also: additional paths with special policies
+        network: whether to allow network access (True for ACP adapters, False for private runs)
+    """
+    import tempfile
+    import os as _os
+    fd, profile_path = tempfile.mkstemp(suffix=".toml", prefix="neural-swarms-window-")
+    try:
+        with _os.fdopen(fd, "w") as f:
+            pid = _os.getpid()
+            f.write(f"default_permissions = \"neural-swarms-{pid}\"\n")
+            f.write(f"[windows]\n")
+            f.write(f'sandbox = "unelevated"\n')
+            f.write(f"[permissions.neural-swarms-{pid}]\n")
+            f.write(f"extends = \":none\"\n")
+            # workspace roots - make roots writable
+            for i, root in enumerate(roots):
+                root_str = str(root).replace("\\", "\\\\")
+                f.write(f'"{root_str}" = true\n')
+            # filesystem policies
+            f.write(f"[permissions.neural-swarms-{pid}.filesystem]\n")
+            f.write(f'":root" = "read"\n')
+            # add other paths from hide/readable/also as needed
+            # hide paths as denied
+            for path in hide:
+                path_str = str(path).replace("\\", "\\\\")
+                f.write(f'(deny file-write* (regex #"{path_str}"))\n')
+            for path in readable:
+                path_str = str(path).replace("\\", "\\\\")
+                f.write(f'(allow file-read* (subpath {path_str}))\n')
+                f.write(f'(deny file-write* (subpath {path_str}))\n')
+            # also paths as writable
+            for path in also:
+                path_str = str(path).replace("\\", "\\\\")
+                f.write(f'(allow file-read* file-write* file-link (subpath {path_str}))\n')
+            # network config
+            f.write(f"[permissions.neural-swarms-{pid}.network]\n")
+            f.write(f"enabled = {'true' if network else 'false'}\n")
+        return profile_path
+    except Exception:
+        _os.unlink(profile_path)
+        raise
+
+
 def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()):
     """The argv that starts an adapter inside the OS sandbox (backend()), or the command as it is
     when there is none. No shell string: the program and its arguments go through as they are.
@@ -299,6 +353,9 @@ def wrap(command, name, run, agent_id, write, project=None, hide=(), readable=()
     if kind == "bubblewrap":
         files = [CLAUDE_FILE] if name == "claude" else []
         return [*BWRAP, *bwrap_args(roots, home_dir, hide, readable, also, files), "--", *command]
+    if kind == "windows":
+        profile_path = windows_profile(roots, home_dir, hide, readable, also, network=not env.get("PRIVATE", False).lower() == "true")
+        return ["codex", "sandbox", "-P", f"neural-swarms-{os.getpid()}", "-C", run, "--", *command]
     return list(command)
 
 
